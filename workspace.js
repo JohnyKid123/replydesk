@@ -1,6 +1,6 @@
 const sourceNames = {1: 'YOPPY / Mermer Foods', 2: 'Malatya Pazari'};
 const $=id=>document.getElementById(id);
-const icons={mic:'<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8"/>',mail:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/>',layers:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 10h18"/>',chat:'<path d="M4 4h16v12H9l-5 4z"/>',check:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',table:'<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M10 9v12"/>',link:'<path d="m10 14 4-4m-6 3-1 1a3 3 0 0 0 4 4l3-3m2-4 1-1a3 3 0 0 0-4-4l-3 3"/>',plus:'<path d="M12 5v14M5 12h14"/>',search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',refresh:'<path d="M20 10a8 8 0 1 0-1 7m1-13v6h-6"/>',clip:'<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9"/>'};
+const icons={mic:'<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8"/>',mail:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/>',layers:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 10h18"/>',chat:'<path d="M4 4h16v12H9l-5 4z"/>',check:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v6l3 2"/>',table:'<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M10 9v12"/>',link:'<path d="m10 14 4-4m-6 3-1 1a3 3 0 0 0 4 4l3-3m2-4 1-1a3 3 0 0 0-4-4l-3 3"/>',plus:'<path d="M12 5v14M5 12h14"/>',search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',refresh:'<path d="M20 10a8 8 0 1 0-1 7m1-13v6h-6"/>',clip:'<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9"/>'};
 for(const i of document.querySelectorAll('[data-icon]'))i.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+icons[i.dataset.icon]+'</svg>';
 const host='https://replydesk-alex-okan.alexvenmil.chatgpt.site/api/desk';
 const valid=k=>/^[0-9a-f]{64}$/.test(k||'');
@@ -85,25 +85,98 @@ async function api(query='',form=null,binary=false){
  return binary?r.blob():r.json();
 }
 function date(v){return new Date(v).toLocaleString('bg-BG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
+// The desk API stores only done=0 or done=1. Follow up stays done=0 and is recorded
+// with the same kind of history line the server already writes for edits, so older
+// clients keep the lead under За обсъждане and still show the note.
+const statusLog={follow:'Премести имейла в Follow up.',done:'Маркира имейла като готов.',open:'Върна имейла за обсъждане.'};
+const statusByLog=new Map(Object.entries(statusLog).map(([state,text])=>[text,state]));
+const statusCache=new Map();
+function isDone(t){return Boolean(t&&t.done)}
+function loggedState(messages){
+ for(let i=messages.length-1;i>=0;i--){
+  const hit=statusByLog.get(String(messages[i].body||'').trim());
+  if(hit) return hit==='follow'?'follow':'open';
+ }
+ return 'open';
+}
+function stateOf(t){
+ if(isDone(t)) return 'done';
+ return statusCache.get(t.id)?.state==='follow'?'follow':'open';
+}
+function statusLabel(t){return stateOf(t)==='done'?'✓ Готово':stateOf(t)==='follow'?'Follow up':'За обсъждане'}
+function saveStatusCache(){
+ try{
+  const obj={}; for(const [id,v] of statusCache) obj[id]=v;
+  localStorage.setItem('replydesk.status.'+room,JSON.stringify(obj));
+ }catch{}
+}
+function loadStatusCache(){
+ try{
+  const raw=JSON.parse(localStorage.getItem('replydesk.status.'+room)||'{}');
+  for(const [id,v] of Object.entries(raw)) if(v&&(v.state==='follow'||v.state==='open')&&typeof v.updated==='number') statusCache.set(id,v);
+ }catch{}
+}
+function pruneStatusCache(){
+ const ids=new Set(items.map(t=>t.id));
+ let dropped=false;
+ for(const id of [...statusCache.keys()]) if(!ids.has(id)){statusCache.delete(id);dropped=true}
+ if(dropped) saveStatusCache();
+}
+function noteStatus(id,messages){
+ const thread=items.find(t=>t.id===id);
+ if(!thread||!Array.isArray(messages)) return false;
+ const state=loggedState(messages);
+ const prev=statusCache.get(id);
+ statusCache.set(id,{state,updated:thread.updated});
+ if(!prev||prev.state!==state||prev.updated!==thread.updated) saveStatusCache();
+ return !prev||prev.state!==state;
+}
+let syncToken=0;
+async function syncStatuses(list){
+ const token=++syncToken;
+ const pending=list.filter(t=>!isDone(t)&&statusCache.get(t.id)?.updated!==t.updated);
+ if(!pending.length) return;
+ let index=0,flipped=false;
+ async function worker(){
+  while(token===syncToken){
+   const i=index++; if(i>=pending.length) return;
+   const t=pending[i];
+   try{
+    const all=await api('?id='+t.id);
+    if(token!==syncToken) return;
+    if(!Array.isArray(all)) continue;
+    const current=items.find(x=>x.id===t.id);
+    if(!current||current.updated!==t.updated) continue;
+    if(noteStatus(t.id,all)) flipped=true;
+   }catch{}
+  }
+ }
+ await Promise.all(Array.from({length:Math.min(4,pending.length)},worker));
+ if(token===syncToken&&flipped) paint();
+}
+loadStatusCache();
 function mailLabels(thread) {
  const labels=node('span','','mail-labels');
  const company=node('span',sourceNames[thread.source],'company-badge');
  company.classList.add(Number(thread.source)===1?'company-mermer':'company-malatq');
- labels.append(company,node('small',thread.done?'✓ Готово':'За обсъждане'));
+ labels.append(company,node('small',statusLabel(thread)));
  return labels;
 }
 function paint(){
- const shown=items.filter(t=>(!source||t.source===source)&&(filter==='all'||Boolean(t.done)===(filter==='done'))&&(t.lead+' '+t.title).toLowerCase().includes($('search').value.trim().toLowerCase()));
- for(const [k,n] of [['all',items.length],['open',items.filter(t=>!t.done).length],['done',items.filter(t=>t.done).length]])$('n-'+k).textContent=n;
+ const term=$('search').value.trim().toLowerCase();
+ const shown=items.filter(t=>(!source||t.source===source)&&(filter==='all'||stateOf(t)===filter)&&(t.lead+' '+t.title).toLowerCase().includes(term));
+ const counts={all:items.length,open:0,follow:0,done:0};
+ for(const t of items) counts[stateOf(t)]++;
+ for(const k of ['all','open','follow','done']) $('n-'+k).textContent=counts[k];
  for(const b of document.querySelectorAll('[data-filter]'))b.classList.toggle('active',!source&&b.dataset.filter===filter);
  for(const b of document.querySelectorAll('[data-source]'))b.classList.toggle('active',Number(b.dataset.source)===source);
- $('listTitle').textContent=source?sourceNames[source]:({all:'Всички имейли',open:'За обсъждане',done:'Готови'})[filter];
+ $('listTitle').textContent=source?sourceNames[source]:({all:'Всички имейли',open:'За обсъждане',follow:'Follow up',done:'Готови'})[filter];
  $('total').textContent=shown.length;$('sheet').hidden=!(source&&sources[source-1]);if(!$('sheet').hidden)$('sheet').href=sources[source-1];
  $('list').replaceChildren(...shown.map(t=>{const b=node('button','','item');b.classList.toggle('active',t.id===active);b.append(mailLabels(t),node('b',t.title),node('small',t.lead+' · '+date(t.updated)));b.onclick=()=>select(t.id).catch(report);return b}));
  if(!shown.length)$('list').append(node('p',items.length?'Няма имейли за този избор.':'Още няма имейли. Добави първия от „Нов имейл“.','listEmpty'));
  const t=items.find(t=>t.id===active);$('thread').hidden=!t;$('empty').hidden=!!t;
- $('edit').hidden=!t||Boolean(t.done);
- if(t){$('subject').textContent=t.title;$('tag').replaceChildren(mailLabels(t));$('lead').textContent=t.lead+(t.rownum?' · ред '+t.rownum:'');$('done').textContent=t.done?'Върни за обсъждане':'✓ Готово'}
+ $('edit').hidden=!t||isDone(t);
+ if(t){$('subject').textContent=t.title;$('tag').replaceChildren(mailLabels(t));$('lead').textContent=t.lead+(t.rownum?' · ред '+t.rownum:'');$('done').textContent=isDone(t)?'Върни за обсъждане':'✓ Готово';$('follow').textContent=stateOf(t)==='follow'?'Върни за обсъждане':'→ Follow up'}
 }
 function report(e){$('status').textContent=e.message||'Връзката прекъсна. Натисни „Обнови“.'}
 
@@ -309,7 +382,7 @@ function audioAttachment(file,mime){
 }
 function entry(m){
  const e=node('div','','entry');e.dataset.id=m.id;e.classList.toggle('own',!!author&&m.author.trim().toLowerCase()===author.toLowerCase());e.append(node('b',m.author),node('time',date(m.created)));if(m.body)e.append(node('p',m.body));
- if(e.classList.contains('own')){
+ if(e.classList.contains('own')&&!statusByLog.has(String(m.body||'').trim())){
   const menu=node('details','','message-menu'),toggle=node('summary','•••');toggle.setAttribute('aria-label','Опции за съобщението');
   const actions=node('div','','message-actions');for(const [op,label] of [['editMessage','Редактирай'],['removeMessage','Изтрий']]){
    const b=node('button',label);b.onclick=()=>{menu.open=false;showMessageForm(m,op)};actions.append(b);
@@ -334,14 +407,18 @@ function entry(m){
 let mVersion=0;
 async function messages(){
  const ver=++mVersion,id=active;if(!id)return;const all=await api('?id='+id);if(active!==id||ver!==mVersion)return;
- const stamp=JSON.stringify([author,all.map(m=>[m.id,m.body])]);if(stamp===messageStamp)return;messageStamp=stamp;
+ const flipped=noteStatus(id,all);
+ const stamp=JSON.stringify([author,all.map(m=>[m.id,m.body])]);if(stamp===messageStamp){if(flipped)paint();return}messageStamp=stamp;
  const rendered=new Map([...$('history').children].map(el=>[el.dataset.id,el]));
+ let added=false;
  for(const m of all){
   const old=rendered.get(m.id),signature=JSON.stringify([author,m.body]);rendered.delete(m.id);
   if(old?.dataset.signature===signature)continue;
-  const el=entry(m);el.dataset.signature=signature;if(old)old.replaceWith(el);else $('history').append(el);
+  const el=entry(m);el.dataset.signature=signature;if(old)old.replaceWith(el);else{$('history').append(el);added=true}
  }
  for(const el of rendered.values())el.remove();
+ if(added) $('history').lastElementChild?.scrollIntoView({block:'nearest'});
+ if(flipped) paint();
 }
 let editingMessage=null;
 function showMessageForm(m,op){
@@ -358,7 +435,18 @@ $('messageForm').onsubmit=async e=>{
  $('msgSave').disabled=true;
  try{await api('',data);$('messageDialog').close();await refresh()}catch(err){$('msgError').textContent=err.message}finally{$('msgSave').disabled=false}
 };
-async function refresh(){const ver=++loadVersion;const all=await api();if(ver!==loadVersion)return;items=all;if(active&&!all.some(t=>t.id===active))await select('');paint();if(active)await messages();$('status').textContent=''}
+async function refresh(){
+ const ver=++loadVersion;const all=await api();if(ver!==loadVersion)return;items=all;
+ if(active&&!all.some(t=>t.id===active))await select('');
+ pruneStatusCache();
+ const cold=items.some(t=>!isDone(t)&&!statusCache.has(t.id));
+ if(!cold)paint();
+ await syncStatuses(items);
+ if(ver!==loadVersion)return;
+ paint();
+ if(active)await messages();
+ $('status').textContent='';
+}
 function move(f,s){filter=f;source=s;select('').catch(report)}
 for(const b of document.querySelectorAll('[data-filter]'))b.onclick=()=>move(b.dataset.filter,0);
 for(const b of document.querySelectorAll('[data-source]'))b.onclick=()=>move('all',Number(b.dataset.source));
@@ -408,8 +496,21 @@ $('editForm').onsubmit=async event=>{
  }catch(err){form.querySelector('.error').textContent=err.message;report(err);await refresh().catch(report)}
  finally{button.disabled=false}
 };
-$('done').onclick=()=>named(async()=>{const t=items.find(i=>i.id===active);if(!t||busy)return;const f=new FormData();f.set('op','status');f.set('id',t.id);f.set('done',t.done?'0':'1');busy=true;$('done').disabled=true;
- try{await api('',f);filter=t.done?'open':'done';source=0;await refresh()}catch(e){report(e)}finally{busy=false;$('done').disabled=false}});
+async function setStatus(next){
+ const t=items.find(i=>i.id===active);
+ if(!t||busy||!statusLog[next]||stateOf(t)===next) return;
+ const note=new FormData();note.set('op','message');note.set('author',author);note.set('id',t.id);note.set('mid',crypto.randomUUID());note.set('body',statusLog[next]);
+ const status=new FormData();status.set('op','status');status.set('id',t.id);status.set('done',next==='done'?'1':'0');
+ busy=true;$('done').disabled=$('follow').disabled=true;
+ try{
+  await api('',note);await api('',status);
+  statusCache.set(t.id,{state:next==='follow'?'follow':'open',updated:t.updated});saveStatusCache();
+  filter=next;source=0;await refresh();
+ }catch(e){await refresh().catch(()=>{});report(e)}
+ finally{busy=false;$('done').disabled=$('follow').disabled=false}
+}
+$('done').onclick=()=>named(()=>{const t=items.find(i=>i.id===active);if(t)return setStatus(isDone(t)?'open':'done')});
+$('follow').onclick=()=>named(()=>{const t=items.find(i=>i.id===active);if(t)return setStatus(stateOf(t)==='follow'?'open':'follow')});
 identity();
 $('logout').hidden=!author;
 $('logout').onclick=()=>{for(const n of profileNames)localStorage.removeItem(savedProfileKey(n));localStorage.removeItem(sessionKey);location.reload()};
